@@ -1,4 +1,4 @@
-# PhoneStyle Desktop Folders（手机式桌面分类）
+# Windows 桌面文件夹美化（Windows Desktop Folder Beautifier）
 
 一套 Windows 原生轻量桌面应用文件夹。使用 .NET Framework / WPF 与 Windows Shell，不需要第三方框架、不改造 Explorer，不需要网络、开机自启或常驻服务。默认六类：**AI、游戏、影音创作、网络网盘、通讯办公、系统与开发工具**。分类可通过安装计划自定义。
 
