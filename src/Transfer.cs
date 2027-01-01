@@ -1,6 +1,6 @@
 ﻿using System;
 using System.IO;
-using System.Linq;
+using System.Linq;using System.Collections.Generic;using System.Web.Script.Serialization;
 using System.Text;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
@@ -19,6 +19,42 @@ static class ShortcutIdentity{
  [DllImport("shell32.dll")]static extern int SHGetNameFromIDList(IntPtr list,uint kind,out IntPtr text);
  static string PidlName(IntPtr list,uint kind){IntPtr ptr=IntPtr.Zero;try{if(list!=IntPtr.Zero&&SHGetNameFromIDList(list,kind,out ptr)==0&&ptr!=IntPtr.Zero)return Marshal.PtrToStringUni(ptr)??"";return "";}finally{if(ptr!=IntPtr.Zero)Marshal.FreeCoTaskMem(ptr);}}
  static void Rel(object o){if(o!=null&&Marshal.IsComObject(o))Marshal.ReleaseComObject(o);}
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+ static extern uint GetFileAttributesW(string path);
+ [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
+ static extern uint GetDriveTypeW(string root);
+
+ // Only suppress a confirmed missing local file. Never resolve or rewrite links.
+ public static bool Visible(string file){
+  if(!file.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase))return true;
+  object native=null;
+  try{
+   native=new ShellLink();
+   ((IPersistFile)native).Load(file,0);
+   var path=new StringBuilder(1024);
+   if(((IShellLinkW)native).GetPath(path,path.Capacity,IntPtr.Zero,4)!=0)return true;
+   string target=path.ToString();
+   if(target.Length<4||target.Length>=259||!Char.IsLetter(target[0])||
+      target[1]!=':'||target[2]!='\\'||target.Contains("%")||target.IndexOf(':',2)>=0)return true;
+   string root=target.Substring(0,3);
+   if(GetDriveTypeW(root)!=3)return true;
+   // Do not probe through junctions, offline placeholders or mounted volumes.
+   int start=3;
+   while(start<=target.Length){
+    int end=target.IndexOf('\\',start);
+    string part=end<0?target:target.Substring(0,end);
+    uint attrs=GetFileAttributesW(part);
+    if(attrs==UInt32.MaxValue){
+     int error=Marshal.GetLastWin32Error();
+     return error!=2&&error!=3;
+    }
+    if((attrs&0x1400)!=0||end<0)return true;
+    start=end+1;
+   }
+   return true;
+  }catch{return true;}finally{Rel(native);}
+ }
+
  static string CanonicalLink(string p,out string friendly){friendly="";object o=null;IntPtr id=IntPtr.Zero;try{o=new ShellLink();((IPersistFile)o).Load(p,0);var link=(IShellLinkW)o;if(link.GetIDList(out id)==0&&id!=IntPtr.Zero){friendly=PidlName(id,0);return PidlName(id,0x80028000);}return "";}catch(Exception ex){throw new IOException("Windows 无法读取此快捷方式（可能已损坏）",ex);}finally{if(id!=IntPtr.Zero)Marshal.FreeCoTaskMem(id);Rel(o);}}
  static string ParsingTarget(string p){object sh=null,folder=null,item=null;try{sh=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));folder=((dynamic)sh).NameSpace(Path.GetDirectoryName(p));if(folder==null)return "";item=((dynamic)folder).ParseName(Path.GetFileName(p));if(item==null)return "";return Convert.ToString(((dynamic)item).ExtendedProperty("System.Link.TargetParsingPath"))??"";}catch{return "";}finally{Rel(item);Rel(folder);Rel(sh);}}
  static bool AppExists(string id){object sh=null,folder=null,item=null;try{sh=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));folder=((dynamic)sh).NameSpace("shell:AppsFolder");if(folder==null)return false;item=((dynamic)folder).ParseName(id);if(item==null)return false;return String.Equals(Convert.ToString(((dynamic)item).Path),id,StringComparison.OrdinalIgnoreCase)||String.Equals(Convert.ToString(((dynamic)item).ExtendedProperty("System.AppUserModel.ID")),id,StringComparison.OrdinalIgnoreCase);}catch{return false;}finally{Rel(item);Rel(folder);Rel(sh);}}
@@ -46,7 +82,35 @@ static class ShellRefresh{
  [DllImport("shell32.dll",CharSet=CharSet.Unicode)]static extern void SHChangeNotify(uint ev,uint flags,[MarshalAs(UnmanagedType.LPWStr)]string item,IntPtr other);
  public static void Created(string p){try{SHChangeNotify(2,5,p,IntPtr.Zero);SHChangeNotify(0x1000,5,Path.GetDirectoryName(p),IntPtr.Zero);}catch{}}
  public static void Removed(string p){try{SHChangeNotify(4,5,p,IntPtr.Zero);SHChangeNotify(0x1000,5,Path.GetDirectoryName(p),IntPtr.Zero);}catch{}}
- public static void GroupIcon(string home=null){try{string p=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),Library.NameAt(home??Library.Home)+".lnk");if(File.Exists(p))SHChangeNotify(0x2000,5,p,IntPtr.Zero);}catch{}}
+ public static void GroupIcon(string home=null){
+  string h=home??Library.Home,p=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),Library.NameAt(h)+".lnk");
+  try{UpdateFoldLink(h,p);}catch(Exception ex){try{File.WriteAllText(Path.Combine(h,"icon-refresh-error.txt"),ex.ToString());}catch{}}
+  try{if(File.Exists(p))SHChangeNotify(0x2000,5,p,IntPtr.Zero);}catch{}
+ }
+ static void UpdateFoldLink(string h,string p){
+  string ico=Path.Combine(h,"Library.ico");if(!File.Exists(p)||!File.Exists(ico))return;
+  string root=Path.GetDirectoryName(Path.GetDirectoryName(h.TrimEnd('\\')));if(String.IsNullOrEmpty(root))return;
+  string manifest=Path.Combine(root,"InstallManifest.json");if(!File.Exists(manifest))return;
+  var serializer=new JavaScriptSerializer();var doc=serializer.DeserializeObject(File.ReadAllText(manifest)) as Dictionary<string,object>;if(doc==null||!doc.ContainsKey("InstallRoot")||!String.Equals(Convert.ToString(doc["InstallRoot"]),root,StringComparison.OrdinalIgnoreCase)||!doc.ContainsKey("DesktopLaunchers"))return;
+  var records=doc["DesktopLaunchers"] as object[];if(records==null)return;Dictionary<string,object> record=null;
+  foreach(var entry in records){var row=entry as Dictionary<string,object>;if(row!=null&&row.ContainsKey("Path")&&row.ContainsKey("Sha256")&&String.Equals(Convert.ToString(row["Path"]),p,StringComparison.OrdinalIgnoreCase)){record=row;break;}}
+  if(record==null||!String.Equals(Convert.ToString(record["Sha256"]),Importer.Sha(p),StringComparison.OrdinalIgnoreCase))return;
+  string folder=Path.Combine(h,"FoldIcons");Directory.CreateDirectory(folder);if((File.GetAttributes(folder)&FileAttributes.ReparsePoint)!=0)return;
+  string version=Path.Combine(folder,"Library-"+Importer.Sha(ico)+".ico");if(!File.Exists(version))File.Copy(ico,version,false);
+  object ws=null,link=null;string temp=Path.Combine(Path.GetDirectoryName(p),".fold-"+Guid.NewGuid().ToString("N")+".lnk"),prior=temp+".bak",manifestTemp=manifest+"."+Guid.NewGuid().ToString("N")+".tmp";bool swapped=false;
+  try{
+   var identity=ShortcutIdentity.Read(p,false);if(identity.Length!=4||!String.Equals(identity[0],Path.Combine(h,"AppLibrary.exe"),StringComparison.OrdinalIgnoreCase)||!String.IsNullOrEmpty(identity[1]))return;
+   if(String.Equals(identity[3],version+",0",StringComparison.OrdinalIgnoreCase))return;
+   File.Copy(p,temp,false);
+   ws=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));link=((dynamic)ws).CreateShortcut(temp);((dynamic)link).IconLocation=version+",0";((dynamic)link).Save();
+   var after=ShortcutIdentity.Read(temp,false);if(!after.Take(3).SequenceEqual(identity.Take(3),StringComparer.OrdinalIgnoreCase)||!String.Equals(after[3],version+",0",StringComparison.OrdinalIgnoreCase))throw new IOException("Desktop icon verification failed");
+   record["Sha256"]=Importer.Sha(temp);File.WriteAllText(manifestTemp,serializer.Serialize(doc),new UTF8Encoding(true));
+   File.Replace(temp,p,prior);swapped=true;if(Importer.Sha(p)!=Convert.ToString(record["Sha256"]))throw new IOException("Desktop link changed unexpectedly");
+   File.Replace(manifestTemp,manifest,null);swapped=false;
+   SHChangeNotify(0x2000,5,p,IntPtr.Zero);SHChangeNotify(0x1000,5,Path.GetDirectoryName(p),IntPtr.Zero);
+  }catch{if(swapped&&File.Exists(prior))File.Replace(prior,p,null);throw;}
+  finally{if(link!=null&&Marshal.IsComObject(link))Marshal.FinalReleaseComObject(link);if(ws!=null&&Marshal.IsComObject(ws))Marshal.FinalReleaseComObject(ws);foreach(string f in new[]{temp,prior,manifestTemp})try{if(File.Exists(f))File.Delete(f);}catch{}}
+ }
 }
 class ExportTicket{
  public string Source,Dest,PublicDest,Group,Stage,Staged,Hash;
